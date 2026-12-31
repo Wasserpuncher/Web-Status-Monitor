@@ -1,5 +1,6 @@
 import requests
 import time
+import threading
 from plyer import notification
 import csv
 import os
@@ -12,13 +13,14 @@ class WebsiteMonitor:
         self.notification_rules = {}
         self.load_websites_from_file()
 
-    def add_website(self, name, url, interval=None):
+    def add_website(self, name, url, interval=None, *, save=True):
         if interval is None:
             interval = self.interval
         self.monitored_websites[name] = {'url': url, 'interval': interval}
         self.status_history[name] = []
         self.notification_rules[name] = {'notify_on_success': True, 'notify_on_failure': True}
-        self.save_websites_to_file()
+        if save:
+            self.save_websites_to_file()
 
     def remove_website(self, name):
         if name in self.monitored_websites:
@@ -37,7 +39,7 @@ class WebsiteMonitor:
                 for row in csv_reader:
                     if len(row) == 3:
                         name, url, interval = row
-                        self.add_website(name, url, int(interval))
+                        self.add_website(name, url, int(interval or self.interval), save=False)
 
     def save_websites_to_file(self):
         with open('websites.csv', 'w', newline='') as csvfile:
@@ -45,10 +47,11 @@ class WebsiteMonitor:
             for name, data in self.monitored_websites.items():
                 csv_writer.writerow([name, data['url'], data['interval']])
 
-    def check_website(self, name, url, interval):
-        while True:
+    def check_website(self, name, url, interval, stop=None):
+        stop = stop or threading.Event()
+        while not stop.is_set():
             try:
-                response = requests.get(url)
+                response = requests.get(url, timeout=10)
                 if response.status_code == 200:
                     status = f"{name} is reachable."
                     if self.notification_rules[name]['notify_on_success']:
@@ -69,15 +72,9 @@ class WebsiteMonitor:
                             message=notification_text,
                             timeout=10
                         )
-                print(status)
-                self.status_history[name].append((time.strftime("%Y-%m-%d %H:%M:%S"), status))
-                if len(self.status_history[name]) > 10:
-                    self.status_history[name].pop(0)
             except requests.exceptions.MissingSchema:
                 status = f"Invalid URL for {name}. Please ensure the URL includes the scheme (e.g., http://)."
-                print(status)
-                self.status_history[name].append((time.strftime("%Y-%m-%d %H:%M:%S"), status))
-            except requests.ConnectionError:
+            except requests.exceptions.RequestException:
                 status = f"{name} is not reachable. No connection."
                 if self.notification_rules[name]['notify_on_failure']:
                     notification_title = "Website Monitoring"
@@ -87,11 +84,11 @@ class WebsiteMonitor:
                         message=notification_text,
                         timeout=10
                     )
-                print(status)
-                self.status_history[name].append((time.strftime("%Y-%m-%d %H:%M:%S"), status))
-                time.sleep(60)  # Wait for 1 minute and retry
-                continue
-            time.sleep(interval)
+            print(status)
+            history = self.status_history[name]
+            history.append((time.strftime("%Y-%m-%d %H:%M:%S"), status))
+            del history[:-10]
+            stop.wait(interval if interval > 0 else self.interval)
 
     def list_websites(self):
         print("\nMonitored Websites:")
@@ -145,9 +142,19 @@ class WebsiteMonitor:
             print(f"The website '{name}' is not in the monitoring list.")
 
     def start_monitoring(self):
-        for name, data in self.monitored_websites.items():
-            print(f"Starting monitoring of {name} ({data['url']}) at an interval of {data['interval']} seconds.")
-            self.check_website(name, data['url'], data['interval'])
+        stop = threading.Event()
+        workers = []
+        try:
+            for name, data in self.monitored_websites.items():
+                print(f"Starting monitoring of {name} ({data['url']}) at an interval of {data['interval']} seconds.")
+                worker = threading.Thread(target=self.check_website,
+                                          args=(name, data['url'], data['interval'], stop))
+                worker.start()
+                workers.append(worker)
+            for worker in workers:
+                worker.join()
+        finally:
+            stop.set()
 
     def set_notification_rules(self, name, notify_on_success=True, notify_on_failure=True):
         if name in self.notification_rules:
@@ -179,7 +186,11 @@ def main():
         if choice == '1':
             name = input("Enter the name of the website: ")
             url = input("Enter the URL of the website (including scheme): ")
-            interval = int(input("Enter the monitoring interval in seconds (optional, default: 60 seconds): "))
+            raw_interval = input("Enter the monitoring interval in seconds (optional, default: 60 seconds): ").strip()
+            if raw_interval and (not raw_interval.isdecimal() or int(raw_interval) <= 0):
+                print("Please enter a positive number of seconds.")
+                continue
+            interval = int(raw_interval) if raw_interval else monitor.interval
             monitor.add_website(name, url, interval)
         
         elif choice == '2':
@@ -194,7 +205,11 @@ def main():
         
         elif choice == '5':
             name = input("Enter the name of the website to change the monitoring interval for: ")
-            new_interval = int(input("Enter the new monitoring interval in seconds: "))
+            raw_interval = input("Enter the new monitoring interval in seconds: ").strip()
+            if not raw_interval.isdecimal() or int(raw_interval) <= 0:
+                print("Please enter a positive number of seconds.")
+                continue
+            new_interval = int(raw_interval)
             monitor.change_interval(name, new_interval)
         
         elif choice == '6':
